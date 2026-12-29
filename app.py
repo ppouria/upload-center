@@ -2426,6 +2426,10 @@ class Handler(BaseHTTPRequestHandler):
         return bool(session) and hmac.compare_digest(token, csrf_token(session))
 
     def send_text(self, code, text):
+        # Browsers opening a page get the styled 404; API calls keep plain text.
+        if (code == 404 and self.command in ("GET", "HEAD")
+                and "text/html" in self.headers.get("Accept", "")):
+            return self.not_found_page(text)
         body = text.encode()
         self.send_response(code)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -2449,6 +2453,19 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     # ---------- pages ----------
+    def not_found_page(self, message):
+        self.send_html(
+            404,
+            f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>404 — Not found</title><style>{STYLE}</style></head>
+<body><div class="wrap"><div class="login" style="text-align:center">
+<h1>404</h1>
+<p class="muted">{html.escape(message.capitalize())}</p>
+<p><a class="btnlink" href="/">Go to home</a></p>
+</div></div></body></html>""",
+        )
+
     def login_page(self, error=""):
         err = f'<div class="error">{html.escape(error)}</div>' if error else ""
         self.send_html(
