@@ -5,3 +5,4 @@ files/
 .uploads/
 __pycache__/
 *.pyc
+revoked.json

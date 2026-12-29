@@ -108,6 +108,13 @@ python3 app.py --set-password
 (This also rotates the secret, invalidating existing sessions and share
 password cookies.)
 
+Optional `config.json` settings when running behind a reverse proxy:
+
+| Key | Effect |
+| --- | --- |
+| `"trusted_proxy": true` | Rate-limit by the `X-Forwarded-For` address set by a proxy on the same machine |
+| `"secure_cookies": true` | Always mark cookies `Secure` (automatic if the proxy sends `X-Forwarded-Proto: https`) |
+
 The config path can be overridden with the `UPLOAD_CENTER_CONFIG`
 environment variable.
 
@@ -157,6 +164,7 @@ All state lives next to `app.py` (or in `files_dir`):
 | `config.json` | Host, port, password hash, secret |
 | `meta.json` | Cached SHA-256 / size / mtime per file |
 | `shares.json` | Share links (path, expiry, password hash, downloads) |
+| `revoked.json` | Logged-out sessions that have not expired yet |
 | `.uploads/` | In-progress resumable upload parts (auto-cleaned after 7 days) |
 
 Back up `files/`, `config.json` and `shares.json` to keep everything.
@@ -186,13 +194,17 @@ Authenticated (session cookie) unless noted. Mutations require the
 
 ## Security notes
 
-- Single shared password (PBKDF2-HMAC-SHA256, 600k iterations), login
-  rate limiting, CSRF tokens on all mutations, path-traversal and
+- Single shared password (PBKDF2-HMAC-SHA256, 600k iterations), rate
+  limiting for login and share passwords, logout revokes the session, CSRF tokens on all mutations, path-traversal and
   zip-slip protection, hidden files are never listed/served.
 - Share-link passwords are hashed the same way; links use random
   18-byte URL-safe tokens.
 - Upload-from-URL refuses private/loopback/link-local hosts (SSRF
-  guard), including after redirects.
+  guard), including after redirects; the connection is made to the checked
+  address, and environment HTTP proxies are not used.
+- Uploaded HTML/SVG never runs as a page on this origin: text files are
+  shown as plain text, SVG is sandboxed, other types are downloaded.
+- Share links follow renames and moves and are removed on delete.
 - **Serve it over HTTPS** in production (e.g. behind Caddy/nginx with
   Let's Encrypt). Over plain HTTP the password and files are not
   encrypted in transit.

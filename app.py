@@ -9,6 +9,7 @@ multiple connections.
 import hashlib
 import hmac
 import html
+import http.client
 import ipaddress
 import json
 import mimetypes
@@ -45,6 +46,11 @@ FILES_DIR = CONFIG.get("files_dir", os.path.join(BASE, "files"))
 META_PATH = os.path.join(BASE, "meta.json")
 SHARES_PATH = os.path.join(BASE, "shares.json")
 UPLOADS_DIR = os.path.join(BASE, ".uploads")
+REVOKED_PATH = os.path.join(BASE, "revoked.json")
+MAX_DRAIN = 1024 * 1024
+# Image types that are safe to show inline (SVG is handled separately).
+RASTER_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp",
+                "image/bmp", "image/avif"}
 os.makedirs(FILES_DIR, exist_ok=True)
 os.makedirs(UPLOADS_DIR, exist_ok=True)
 
@@ -53,7 +59,8 @@ _shares_lock = threading.Lock()
 _uploads_lock = threading.Lock()
 _remote_jobs = {}  # id -> {status, name, done, total, error}
 _login_lock = threading.Lock()
-_login_fails = {}  # ip -> [timestamps]
+_login_fails = {}  # (ip, scope) -> [timestamps]
+_revoked_lock = threading.Lock()
 
 
 def load_meta():
@@ -148,6 +155,25 @@ def save_shares(shares):
     os.replace(tmp, SHARES_PATH)
 
 
+def update_shares(old_rel, new_rel=None):
+    """Keep share links attached to their item: follow it to new_rel, or
+    remove the links when new_rel is None (item deleted)."""
+    with _shares_lock:
+        shares = load_shares()
+        changed = False
+        for token, sh in list(shares.items()):
+            path = sh["path"]
+            if path != old_rel and not path.startswith(old_rel + "/"):
+                continue
+            if new_rel is None:
+                del shares[token]
+            else:
+                sh["path"] = new_rel + path[len(old_rel):]
+            changed = True
+        if changed:
+            save_shares(shares)
+
+
 def hash_share_password(password):
     salt = secrets.token_bytes(16)
     dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200_000)
@@ -176,24 +202,47 @@ def check_password(password):
         return False
 
 
+def sign_session(payload):
+    return hmac.new(
+        CONFIG["secret"].encode(), f"session:{payload}".encode(), hashlib.sha256
+    ).hexdigest()
+
+
+def load_revoked():
+    try:
+        with open(REVOKED_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def revoke_session(value):
+    exp, nonce, _sig = value.split(".")
+    with _revoked_lock:
+        now = time.time()
+        revoked = {k: v for k, v in load_revoked().items() if v > now}
+        revoked[nonce] = int(exp)
+        tmp = REVOKED_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(revoked, f)
+        os.replace(tmp, REVOKED_PATH)
+
+
 def make_session():
     exp = int(time.time()) + SESSION_DAYS * 86400
-    sig = hmac.new(
-        CONFIG["secret"].encode(), f"session:{exp}".encode(), hashlib.sha256
-    ).hexdigest()
-    return f"{exp}.{sig}"
+    payload = f"{exp}.{secrets.token_hex(16)}"
+    return f"{payload}.{sign_session(payload)}"
 
 
 def valid_session(value):
     try:
-        exp_s, sig = value.split(".", 1)
-        exp = int(exp_s)
-        if exp < time.time():
+        exp, nonce, sig = value.split(".")
+        if int(exp) < time.time():
             return False
-        expected = hmac.new(
-            CONFIG["secret"].encode(), f"session:{exp}".encode(), hashlib.sha256
-        ).hexdigest()
-        return hmac.compare_digest(sig, expected)
+        if not hmac.compare_digest(sig, sign_session(f"{exp}.{nonce}")):
+            return False
+        with _revoked_lock:
+            return nonce not in load_revoked()
     except Exception:
         return False
 
@@ -204,10 +253,33 @@ def csrf_token(session):
     ).hexdigest()
 
 
+def too_many_attempts(key):
+    """Count an attempt before the password is checked, so that parallel
+    requests cannot slip past the limit."""
+    now = time.time()
+    with _login_lock:
+        fails = [t for t in _login_fails.get(key, []) if now - t < 600]
+        limited = len(fails) >= 10
+        if not limited:
+            fails.append(now)
+        _login_fails[key] = fails
+        return limited
+
+
+def clear_attempts(key):
+    with _login_lock:
+        _login_fails.pop(key, None)
+
+
+def bad_part(part):
+    # On Windows "D:" (or "name:stream") would leave the files folder.
+    return os.name == "nt" and ":" in part
+
+
 def safe_name(name):
     name = unquote(name or "").strip()
-    name = os.path.basename(name.replace("\\", "/"))
-    if not name or name in (".", "..") or "\x00" in name or name.startswith("."):
+    name = name.replace("\\", "/").rsplit("/", 1)[-1]
+    if not name or name in (".", "..") or "\x00" in name or name.startswith(".") or bad_part(name):
         return None
     if len(name.encode("utf-8")) > 240:
         return None
@@ -223,7 +295,7 @@ def safe_rel_path(path):
     parts = []
     for part in path.replace("\\", "/").split("/"):
         part = part.strip()
-        if not part or part in (".", "..") or "\x00" in part or part.startswith("."):
+        if not part or part in (".", "..") or "\x00" in part or part.startswith(".") or bad_part(part):
             return None
         if len(part.encode("utf-8")) > 240:
             return None
@@ -2207,14 +2279,108 @@ def audio_metadata(path):
     return info
 
 
+def public_address(address):
+    ip = ipaddress.ip_address(address.split("%")[0])
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+def public_connection(address, timeout=None, source_address=None):
+    """create_connection() that resolves once, refuses non-public addresses
+    and connects to the checked IP (no DNS rebinding window)."""
+    host, port = address
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not infos or not all(public_address(i[4][0]) for i in infos):
+        raise ValueError("that host is not allowed (private/local address)")
+    error = None
+    for info in infos:
+        try:
+            return socket.create_connection(
+                (info[4][0], port), timeout, source_address)
+        except OSError as e:
+            error = e
+    raise error
+
+
+class SafeHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = public_connection
+
+
+class SafeHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = public_connection
+
+
+class SafeHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(SafeHTTPConnection, req)
+
+
+class SafeHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(SafeHTTPSConnection, req)
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
+class BodyReader:
+    """Limits reads to the declared request body and tracks what is left."""
+
+    def __init__(self, raw, length):
+        self.raw = raw
+        self.left = length
+
+    def read(self, size=-1):
+        if size is None or size < 0 or size > self.left:
+            size = self.left
+        data = self.raw.read(size) if size else b""
+        self.left -= len(data)
+        return data
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "UploadCenter/1.0"
+    timeout = 120  # drop stalled connections
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        lengths = self.headers.get_all("Content-Length") or ["0"]
+        value = lengths[0].strip()
+        if (self.headers.get("Transfer-Encoding") or len(set(lengths)) > 1
+                or not (value.isascii() and value.isdigit())
+                or len(value) > 15):
+            self.close_connection = True
+            self.send_error(400, "bad request body framing")
+            return False
+        self.raw_rfile = self.rfile
+        self.rfile = BodyReader(self.raw_rfile, int(value))
+        return True
+
+    def handle_one_request(self):
+        self.raw_rfile = None
+        try:
+            super().handle_one_request()
+        finally:
+            # An unread body must never be parsed as the next request.
+            if self.raw_rfile is not None:
+                body, self.rfile = self.rfile, self.raw_rfile
+                if body.left > MAX_DRAIN:
+                    self.close_connection = True
+                elif body.left and not self.close_connection:
+                    try:
+                        body.read()
+                    except OSError:
+                        pass
+                    if body.left:
+                        self.close_connection = True
 
     def log_message(self, fmt, *args):
         sys.stderr.write(
@@ -2228,6 +2394,19 @@ class Handler(BaseHTTPRequestHandler):
         if morsel and valid_session(morsel.value):
             return morsel.value
         return None
+
+    def client_ip(self):
+        ip = self.client_address[0]
+        # Only believe X-Forwarded-For from a local reverse proxy, opt-in.
+        if CONFIG.get("trusted_proxy") and ip in ("127.0.0.1", "::1"):
+            forwarded = self.headers.get("X-Forwarded-For", "")
+            ip = forwarded.split(",")[-1].strip() or ip
+        return ip
+
+    def cookie_flags(self):
+        https = (CONFIG.get("secure_cookies")
+                 or self.headers.get("X-Forwarded-Proto") == "https")
+        return "HttpOnly; SameSite=Lax" + ("; Secure" if https else "")
 
     def require_auth(self):
         if self.session():
@@ -2598,7 +2777,21 @@ class Handler(BaseHTTPRequestHandler):
             status = 206
         length = max(0, end - start + 1) if size else 0
         ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        disposition = "inline" if inline else "attachment"
+        csp = ""
+        if inline:
+            # Uploaded content must never run as a page on this origin.
+            if ctype == "image/svg+xml":
+                csp = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+            elif os.path.splitext(name)[1].lower() in TEXT_EXTS:
+                ctype = "text/plain; charset=utf-8"
+                csp = "sandbox"
+            elif not (ctype in RASTER_TYPES or ctype == "application/pdf"
+                      or ctype.startswith(("audio/", "video/"))):
+                disposition = "attachment"
         self.send_response(status)
+        if csp:
+            self.send_header("Content-Security-Policy", csp)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Content-Type", ctype)
@@ -2607,7 +2800,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Last-Modified", last_mod)
         self.send_header(
             "Content-Disposition",
-            f"{'inline' if inline else 'attachment'}; filename*=UTF-8''{quote(name)}",
+            f"{disposition}; filename*=UTF-8''{quote(name)}",
         )
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
@@ -2624,7 +2817,8 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 try:
                     self.wfile.write(data)
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                    self.close_connection = True
                     return
                 remaining -= len(data)
 
@@ -2757,6 +2951,7 @@ class Handler(BaseHTTPRequestHandler):
         if os.path.exists(dest):
             return self.send_text(409, "a file or folder with that name already exists")
         os.rename(src, dest)
+        update_shares(rel, new_rel)
         with _meta_lock:
             meta = load_meta()
             prefix = rel + "/"
@@ -2789,6 +2984,7 @@ class Handler(BaseHTTPRequestHandler):
             os.unlink(path)
         else:
             return self.send_text(404, "not found")
+        update_shares(rel)
         with _meta_lock:
             meta = load_meta()
             prefix = rel + "/"
@@ -3115,9 +3311,13 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(min(length, 10000)).decode(errors="replace")
         password = parse_qs(body).get("password", [""])[0]
+        key = (self.client_ip(), token)
+        if too_many_attempts(key):
+            return self.send_text(429, "too many attempts, try later")
         if not check_share_password(password, sh.get("password_hash", "")):
             time.sleep(1)
             return self.send_text(403, "wrong password")
+        clear_attempts(key)
         sig = hmac.new(
             CONFIG["secret"].encode(), f"share:{token}".encode(), hashlib.sha256
         ).hexdigest()
@@ -3126,7 +3326,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header(
             "Set-Cookie",
             f"uc_share_{token}={sig}; Path=/s/{token}; Max-Age=86400; "
-            "HttpOnly; SameSite=Lax",
+            f"{self.cookie_flags()}",
         )
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -3203,7 +3403,7 @@ class Handler(BaseHTTPRequestHandler):
                                 full = os.path.join(root, fn)
                                 sub = os.path.relpath(full, path).replace(os.sep, "/")
                                 zf.write(full, f"{arc}/{sub}")
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
 
     def handle_zip_download(self):
@@ -3259,7 +3459,7 @@ class Handler(BaseHTTPRequestHandler):
                     name = info.filename.replace("\\", "/")
                     parts = [p for p in name.split("/")
                              if p and p not in (".", "..")]
-                    if not parts or any(p.startswith(".") for p in parts):
+                    if not parts or any(p.startswith(".") or bad_part(p) for p in parts):
                         continue
                     target = os.path.join(dest, *parts)
                     if info.is_dir():
@@ -3318,12 +3518,14 @@ class Handler(BaseHTTPRequestHandler):
             if os.path.exists(dest):
                 if overwrite and os.path.isfile(dest) and os.path.isfile(resolve(rel)):
                     os.unlink(dest)
+                    update_shares(new_rel)
                 else:
                     conflicts.append(rel)
                     continue
             try:
                 if mode == "move":
                     shutil.move(resolve(rel), dest)
+                    update_shares(rel, new_rel)
                 elif os.path.isdir(resolve(rel)):
                     shutil.copytree(resolve(rel), dest)
                 else:
@@ -3370,6 +3572,8 @@ class Handler(BaseHTTPRequestHandler):
             elif os.path.isfile(path):
                 os.unlink(path)
                 deleted.append(rel)
+        for rel in deleted:
+            update_shares(rel)
         with _meta_lock:
             meta = load_meta()
             for rel in deleted:
@@ -3533,19 +3737,6 @@ class Handler(BaseHTTPRequestHandler):
         ).start()
         self.send_json(202, {"id": job_id})
 
-    @staticmethod
-    def remote_host_allowed(hostname):
-        try:
-            infos = socket.getaddrinfo(hostname, None)
-        except OSError:
-            return False
-        for info in infos:
-            ip = ipaddress.ip_address(info[4][0])
-            if (ip.is_private or ip.is_loopback or ip.is_link_local
-                    or ip.is_multicast or ip.is_reserved or ip.is_unspecified):
-                return False
-        return bool(infos)
-
     def remote_worker(self, job_id, url, dir_rel):
         job = _remote_jobs[job_id]
         tmp = os.path.join(UPLOADS_DIR, f"remote-{job_id}.part")
@@ -3555,11 +3746,12 @@ class Handler(BaseHTTPRequestHandler):
                 parsed = urlparse(current)
                 if parsed.scheme not in ("http", "https") or not parsed.hostname:
                     raise ValueError("bad URL")
-                if not self.remote_host_allowed(parsed.hostname):
-                    raise ValueError("that host is not allowed (private/local address)")
                 req = urllib.request.Request(
                     current, headers={"User-Agent": "UploadCenter/1.0"})
-                opener = urllib.request.build_opener(NoRedirect())
+                # No environment proxy: it would resolve names on its own.
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({}), SafeHTTPHandler(),
+                    SafeHTTPSHandler(), NoRedirect())
                 try:
                     resp = opener.open(req, timeout=30)
                     break
@@ -3718,7 +3910,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_text(404, "no cover")
         body = info["cover"]
         self.send_response(200)
-        self.send_header("Content-Type", info["cover_mime"])
+        mime = info["cover_mime"].lower()
+        self.send_header("Content-Type",
+                         mime if mime in RASTER_TYPES else "image/jpeg")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "private, max-age=86400")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -3832,10 +4026,11 @@ class Handler(BaseHTTPRequestHandler):
         if not self.require_auth():
             return
         if parsed.path == "/logout":
+            revoke_session(self.session())
             self.send_html(
                 200,
                 '<!doctype html><meta http-equiv="refresh" content="0;url=/login">',
-                [("Set-Cookie", "uc_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")],
+                [("Set-Cookie", f"uc_session=; Path=/; Max-Age=0; {self.cookie_flags()}")],
             )
             return
         if parsed.path == "/delete":
@@ -3867,25 +4062,19 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_text(404, "not found")
 
     def handle_login(self):
-        ip = self.client_address[0]
-        now = time.time()
-        with _login_lock:
-            fails = [t for t in _login_fails.get(ip, []) if now - t < 600]
-            _login_fails[ip] = fails
-            if len(fails) >= 10:
-                return self.send_text(429, "too many attempts, try later")
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(min(length, 10000)).decode(errors="replace")
+        key = (self.client_ip(), "login")
+        body = self.rfile.read(10000).decode(errors="replace")
         password = parse_qs(body).get("password", [""])[0]
+        if too_many_attempts(key):
+            return self.send_text(429, "too many attempts, try later")
         if not check_password(password):
-            with _login_lock:
-                _login_fails.setdefault(ip, []).append(now)
             time.sleep(1)
             return self.login_page("Wrong password.")
+        clear_attempts(key)
         session = make_session()
         cookie = (
             f"uc_session={session}; Path=/; Max-Age={SESSION_DAYS * 86400}; "
-            "HttpOnly; SameSite=Lax"
+            f"{self.cookie_flags()}"
         )
         self.send_response(302)
         self.send_header("Location", "/")
