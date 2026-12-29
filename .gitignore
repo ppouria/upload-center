@@ -1,0 +1,7 @@
+config.json
+meta.json
+shares.json
+files/
+.uploads/
+__pycache__/
+*.pyc
