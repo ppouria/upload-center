@@ -2933,25 +2933,35 @@ class Handler(BaseHTTPRequestHandler):
             ).strftime("%Y-%m-%d %H:%M") + "</p>"
         if not is_dir:
             st = os.stat(resolve(rel))
-            kind = file_kind(name, False)
-            preview = ""
-            raw = f"/s/{token}/raw"
-            if kind == "image":
-                preview = f'<p><img class="share-preview" src="{raw}" alt=""></p>'
-            elif kind == "video":
-                preview = f'<p><video class="share-preview" controls src="{raw}"></video></p>'
-            elif kind == "audio":
-                preview = f'<p><audio controls src="{raw}" style="width:100%"></audio></p>'
-            body = f"""<h1>{html.escape(name)}</h1>
-<p class="muted">{human_size(st.st_size)} &middot; {html.escape(file_type(name, False))}</p>
-{preview}{exp}
-<p><a class="btnlink" href="/s/{token}/download">{icon("download")}Download</a></p>"""
+            # Same table layout as a folder share, with the file as its only row.
+            href = f"/s/{token}/download"
+            thumb = ""
+            if file_kind(name, False) == "image":
+                thumb = f'<img class="thumb" src="/s/{token}/raw" alt=""> '
+            date = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
+            digest = (load_meta().get(rel) or {}).get("sha256", "")
+            size = human_size(st.st_size)
             return self.send_html(
                 200,
                 f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(name)} — Shared</title><style>{STYLE}</style></head>
-<body><div class="wrap share-page">{body}</div></body></html>""",
+<body><div class="wrap">
+<div class="topbar"><h1>Index of /</h1></div>
+<div class="tools">
+<a class="btnlink" href="{href}">{icon("download")}Download</a>
+<span class="count">1 item</span>
+</div>
+{exp}
+<div class="table-wrap"><table id="listing"><thead><tr>
+<th>Name</th><th class="num">Size</th><th>Last modified</th><th>Type</th><th>SHA-256</th>
+</tr></thead><tbody><tr>
+<td>{thumb}<a href="{href}">{html.escape(name)}</a></td><td class="num">{size}</td>
+<td class="date">{date}</td><td>{html.escape(file_type(name, False))}</td>
+<td class="hash">{digest or "-"}</td>
+</tr></tbody></table></div>
+<footer>1 file &middot; {size} total</footer>
+</div></body></html>""",
             )
         total, count = dir_size_count(resolve(rel))
         if sh.get("as_zip"):
